@@ -130,10 +130,9 @@ limiter = Limiter(
 )
 
 SECRET_API_KEY = os.environ.get("SECRET_API_KEY")	
-DB = "/data/licenses.db"
+DB = "licenses.db"
 
 # Ensure folder exists
-os.makedirs("/data", exist_ok=True)
 
 print("Database path:", DB)
 print("Files in /data:", os.listdir("/data") if os.path.exists("/data") else "No /data")
