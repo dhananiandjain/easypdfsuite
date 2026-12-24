@@ -17,8 +17,8 @@ import io
 
 login_attempts = {}
 LICENSE_DAYS = 365
-TRIAL_DAYS = 30
-TRIALS_PER_IP = int(os.environ.get("TRIALS_PER_IP", "5"))   # PCs of one office share one IP
+TRIAL_DAYS = 183   # free for everybody: 6 months
+TRIALS_PER_IP = int(os.environ.get("TRIALS_PER_IP", "50"))   # PCs of one office share one IP
 # Price in paise (Rs 999 = 99900). Payments below this do not get a key automatically.
 LICENSE_PRICE_PAISE = int(os.environ.get("LICENSE_PRICE_PAISE", "0"))
 BLOCK_TIME = 600  # 10 minutes
