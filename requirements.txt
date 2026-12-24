@@ -3,4 +3,5 @@ gunicorn
 bcrypt
 PyJWT
 flask-limiter
-
+psycopg[binary]
+cryptography

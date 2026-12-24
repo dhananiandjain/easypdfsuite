@@ -1,17 +1,26 @@
 from flask import Flask, request, jsonify
 from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
 from flask import render_template_string
 from flask import make_response
+from flask import g
+import base64
 import sqlite3
 import csv
 import datetime
 import hashlib
-import random, string
+import re
+import secrets, string
+import threading
 import hmac, json
 import os
 import io
+
 login_attempts = {}
+LICENSE_DAYS = 365
+TRIAL_DAYS = 30
+TRIALS_PER_IP = int(os.environ.get("TRIALS_PER_IP", "5"))   # PCs of one office share one IP
+# Price in paise (Rs 999 = 99900). Payments below this do not get a key automatically.
+LICENSE_PRICE_PAISE = int(os.environ.get("LICENSE_PRICE_PAISE", "0"))
 BLOCK_TIME = 600  # 10 minutes
 MAX_ATTEMPTS = 5
 import jwt
@@ -30,13 +39,14 @@ JWT_EXPIRY = 300  # 5 minutes
 
 
 def send_email(to_email, key):
+    """Returns True when Gmail accepted the mail."""
     sender = "easypdftool.ai@gmail.com"
 
     password = os.environ.get("EMAIL_PASS")   # 🔥 ADD THIS
 
     if not password:
         print("Email password not set")
-        return
+        return False
 
     subject = "Your EASY PDF TOOL License Key"
     html_body = f"""
@@ -102,14 +112,16 @@ def send_email(to_email, key):
     msg["To"] = to_email
 
     try:
-        server = smtplib.SMTP("smtp.gmail.com", 587)
+        server = smtplib.SMTP("smtp.gmail.com", 587, timeout=30)
         server.starttls()
         server.login(sender, password)
         server.send_message(msg)
         server.quit()
         print("Email sent successfully")
+        return True
     except Exception as e:
         print("Email error:", e)
+        return False
 
 
 
@@ -123,24 +135,117 @@ SIGN_SECRET = SIGN_SECRET.encode()
 
 app = Flask(__name__)
 
+
+def client_ip():
+    """Real visitor IP. On Render every request arrives through a proxy, so
+    request.remote_addr is the proxy's address (the same for many customers)."""
+    if os.environ.get("RENDER"):
+        cf_ip = (request.headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            return cf_ip
+    return request.remote_addr or "unknown"
+
+
+_DEVICE_RE = re.compile(r"[A-Za-z0-9_.:\-]{1,128}")
+
+
+def clean_device(value):
+    """Device ids are written into the admin page, so accept only plain ids."""
+    return value if isinstance(value, str) and _DEVICE_RE.fullmatch(value) else None
+
+
+def clean_text(value, limit=200):
+    return str(value).replace("\x00", "")[:limit] if value else ""   # Postgres refuses NUL
+
+
+def new_license_key():
+    return ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(12))
+
+
+def insert_license(c, key, email=""):
+    # Not activated yet: the real expiry is set by /verify on the first PC
+    expiry = str(datetime.date.today() + datetime.timedelta(days=LICENSE_DAYS))
+    c.execute("INSERT INTO licenses (key, expiry, device, email, pc_name, activated_on) VALUES (?, ?, ?, ?, ?, ?)",
+              (key, expiry, "", email, "", ""))
+    return expiry
+
+
+def csv_safe(rows):
+    """Stop Excel from running customer-supplied text as a formula."""
+    return [["'" + v if isinstance(v, str) and v[:1] in "=+-@" and v else v for v in row] for row in rows]
+
 limiter = Limiter(
-    key_func=get_remote_address,
+    key_func=client_ip,
     app=app,
     default_limits=["20 per minute"]
 )
 
 SECRET_API_KEY = os.environ.get("SECRET_API_KEY")	
-DB = "licenses.db"
+# -------- DATABASE --------
+# DATABASE_URL set  -> Postgres (use this on Render)
+# DATABASE_URL empty -> SQLite file (testing on your own PC)
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DB = os.environ.get("DB_PATH", "licenses.db")
 
-# Ensure folder exists
+if DATABASE_URL:
+    import psycopg
+    print("Database: Postgres")
+else:
+    if os.environ.get("RENDER") and not os.environ.get("DB_PATH"):
+        # Render erases local files on every restart: stop here instead of losing licenses.
+        # (When a new deploy fails to start, Render keeps the previous version running.)
+        raise Exception("DATABASE_URL not set")
+    print("Database: SQLite", DB)
 
-print("Database path:", DB)
-print("Files in /data:", os.listdir("/data") if os.path.exists("/data") else "No /data")
+
+class PgCursor:
+    """Lets the same SQL (with ? placeholders) run on Postgres."""
+    def __init__(self, cur):
+        self.cur = cur
+
+    def execute(self, sql, params=()):
+        self.cur.execute(sql.replace("?", "%s"), params)
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self.cur, name)
+
+
+class PgConnection:
+    def __init__(self):
+        # prepare_threshold=None: also works through connection poolers (Neon, Supabase)
+        self.conn = psycopg.connect(DATABASE_URL, connect_timeout=15, prepare_threshold=None)
+
+    def cursor(self):
+        return PgCursor(self.conn.cursor())
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+
+def connect_db():
+    return PgConnection() if DATABASE_URL else sqlite3.connect(DB)
+
+
+def get_db():
+    """Connection for this request; always closed at the end, also after an error."""
+    conn = connect_db()
+    g.setdefault("db_connections", []).append(conn)
+    return conn
+
+
+@app.teardown_appcontext
+def close_db(exc):
+    for conn in g.pop("db_connections", []):
+        conn.close()   # anything not committed is rolled back
 
 # -------- CREATE DATABASE --------
 def init_db():
-    conn = sqlite3.connect(DB)
+    conn = connect_db()
     c = conn.cursor()
+    if DATABASE_URL:
+        # Several gunicorn workers start together: create the tables one at a time
+        c.execute("SELECT pg_advisory_xact_lock(726354)")
 
     c.execute("""
     CREATE TABLE IF NOT EXISTS licenses (
@@ -149,20 +254,18 @@ def init_db():
         device TEXT,
         email TEXT,
         pc_name TEXT,
-        reset_count INTEGER DEFAULT 0
+        reset_count INTEGER DEFAULT 0,
+        activated_on TEXT
     )
     """)
 
-    # ✅ SAFE MIGRATION (INSIDE FUNCTION)
-    try:
-        c.execute("ALTER TABLE licenses ADD COLUMN email TEXT")
-    except:
-        pass
-
-    try:
-        c.execute("ALTER TABLE licenses ADD COLUMN pc_name TEXT")
-    except:
-        pass
+    # Old SQLite files: add columns that did not exist yet
+    if not DATABASE_URL:
+        for column in ("email", "pc_name", "activated_on"):
+            try:
+                c.execute(f"ALTER TABLE licenses ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError:
+                pass   # already there
 
 # ✅ ADD THIS BELOW (DO NOT REMOVE ABOVE)
     c.execute("""
@@ -174,10 +277,31 @@ def init_db():
     )
     """)
 
-    try:
-        c.execute("ALTER TABLE trials ADD COLUMN pc_name TEXT")
-    except:
-        pass
+    if not DATABASE_URL:
+        try:
+            c.execute("ALTER TABLE trials ADD COLUMN pc_name TEXT")
+        except sqlite3.OperationalError:
+            pass   # already there
+
+    # One row per Razorpay payment, so a repeated webhook never creates a second key
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS payments (
+        payment_id TEXT PRIMARY KEY,
+        license_key TEXT,
+        created_at TEXT,
+        email TEXT,
+        amount INTEGER,
+        note TEXT
+    )
+    """)
+
+    # Devices that ever had a license: they do not get a fresh trial after expiry
+    c.execute("CREATE TABLE IF NOT EXISTS licensed_devices (device TEXT PRIMARY KEY)")
+    c.execute("INSERT INTO licensed_devices SELECT DISTINCT device FROM licenses WHERE device IS NOT NULL AND device != '' ON CONFLICT DO NOTHING")
+
+    # Licenses that were bound before activated_on existed: their year is already running
+    c.execute("UPDATE licenses SET activated_on='before' WHERE (activated_on IS NULL OR activated_on='') "
+              "AND device IS NOT NULL AND device != ''")
 
     conn.commit()
     conn.close()
@@ -190,61 +314,86 @@ def sign_data(data_dict):
     return signature
 
 
+# The app (version 1.1+) only trusts answers signed with this private key; it contains just the
+# public half, so a fake license server cannot unlock it.
+LICENSE_SIGN_KEY = os.environ.get("LICENSE_SIGN_KEY", "").strip()
+if LICENSE_SIGN_KEY:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    SIGNER = Ed25519PrivateKey.from_private_bytes(base64.b64decode(LICENSE_SIGN_KEY))
+elif os.environ.get("RENDER"):
+    raise Exception("LICENSE_SIGN_KEY not set")
+else:
+    SIGNER = None
+
+
 def signed_response(data):
+    """signature: for app version 1.0. signed + sig: for 1.1 and later."""
     data["signature"] = sign_data(data.copy())
+    if SIGNER:
+        req = request.get_json(silent=True) or {}
+        proof = {k: v for k, v in data.items() if k != "signature"}
+        proof.update(type=request.path.strip("/"), device=clean_device(req.get("device")) or "",
+                     key=clean_text(req.get("key")).strip(), nonce=clean_text(req.get("nonce"), 64),
+                     time=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"))
+        data["signed"] = json.dumps(proof, sort_keys=True)
+        data["sig"] = base64.b64encode(SIGNER.sign(data["signed"].encode())).decode()
     return jsonify(data)
 
 # -------- VERIFY LICENSE --------
-@limiter.limit("10 per minute")
 @app.route("/verify", methods=["POST"])
+@limiter.limit("10 per minute")
 def verify():
-    
-    data = request.json
-    key = data.get("key")
-    device = data.get("device")
-    email = data.get("email")
-    pc_name = data.get("pc_name")
-    ip = request.remote_addr
+    data = request.get_json(silent=True) or {}
+    key = clean_text(data.get("key")).strip()
+    device = clean_device(data.get("device"))
+    email = clean_text(data.get("email"))
+    pc_name = clean_text(data.get("pc_name"))
 
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
+    if not key or not device:
+        return signed_response({"valid": False, "msg": "Invalid request"})
 
-    c.execute("SELECT expiry, device, reset_count FROM licenses WHERE key=?", (key,))
-    row = c.fetchone()
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute("SELECT expiry, device, activated_on FROM licenses WHERE key=?", (key,))
+        row = c.fetchone()
 
-    if not row:
-        return signed_response({"valid": False, "msg": "Invalid key"})
+        if not row:
+            return signed_response({"valid": False, "msg": "Invalid key"})
 
-    expiry, saved_device, reset_count = row
+        expiry, saved_device, activated_on = row
 
-    # ✅ Expiry check
-    if expiry != "lifetime":
-        if datetime.date.today() > datetime.datetime.strptime(expiry, "%Y-%m-%d").date():
-            return signed_response({"valid": False, "msg": "Expired"})
+        # ✅ Terms: 1 year from activation. The date is set once, on the very first PC, so
+        # moving the license to another PC does not extend it.
+        if not activated_on and not saved_device and expiry != "lifetime":
+            expiry = str(datetime.date.today() + datetime.timedelta(days=LICENSE_DAYS))
 
-    # ✅ Device check
-    if saved_device and saved_device != device:
-        return signed_response({"valid": False, "msg": "Used on another device"})
+        # ✅ Expiry check
+        if expiry != "lifetime":
+            if datetime.date.today() > datetime.datetime.strptime(expiry, "%Y-%m-%d").date():
+                return signed_response({"valid": False, "msg": "Expired"})
 
-    # ✅ First time bind device
-    if not saved_device:
-        if email:
+        # ✅ Device check
+        if saved_device and saved_device != device:
+            return signed_response({"valid": False, "msg": "Used on another device"})
+
+        # ✅ First time bind device (the WHERE stops two PCs binding at the same moment)
+        if not saved_device:
             c.execute(
-                "UPDATE licenses SET device=?, email=?, pc_name=? WHERE key=?",
-                (device, email, pc_name, key)
+                "UPDATE licenses SET device=?, pc_name=?, expiry=?, "
+                "activated_on=CASE WHEN activated_on IS NULL OR activated_on='' THEN ? ELSE activated_on END, "
+                "email=CASE WHEN ?!='' THEN ? ELSE email END "
+                "WHERE key=? AND (device IS NULL OR device='')",
+                (device, pc_name, expiry, str(datetime.date.today()), email, email, key)
             )
-        else:
-            c.execute(
-                "UPDATE licenses SET device=?, pc_name=? WHERE key=?",
-                (device, pc_name, key)
-            )
+            if c.rowcount != 1:
+                return signed_response({"valid": False, "msg": "Used on another device"})
+
+        c.execute("INSERT INTO licensed_devices (device) VALUES (?) ON CONFLICT DO NOTHING", (device,))
+        c.execute("DELETE FROM trials WHERE device=?", (device,))
         conn.commit()
-
-    # 🔥 NEW: REMOVE FROM TRIAL TABLE
-    c.execute("DELETE FROM trials WHERE device=?", (device,))
-    conn.commit()
-
-    conn.close()
+    finally:
+        conn.close()
 
     # 🔐 SECURE RESPONSE HERE
     return signed_response({
@@ -252,35 +401,21 @@ def verify():
         "expiry": expiry,
         "device": device
     })
-    
+
 # -------- GENERATE LICENSE --------
-@limiter.limit("3 per minute")
 @app.route("/generate", methods=["POST"])
+@limiter.limit("3 per minute")
 def generate():
     # 🔐 Admin login check
     if not verify_token(request):
         return jsonify({"error": "Unauthorized"}), 401
        
     
-    key = ''.join(random.choices(string.ascii_uppercase + string.digits, k=12))
+    key = new_license_key()
 
-    days = 365
-
-    if days == 0:
-        expiry = "lifetime"
-    else:
-        expiry = str(datetime.date.today() + datetime.timedelta(days=days))
-
-    conn = sqlite3.connect(DB)
-    c = conn.cursor()
-
-    c.execute(
-        "INSERT INTO licenses (key, expiry, device, email, pc_name) VALUES (?, ?, ?, ?, ?)",
-        (key, expiry, "", "", "")
-    )
-
+    conn = get_db()
+    expiry = insert_license(conn.cursor(), key)
     conn.commit()
-    conn.close()
 
     return jsonify({"key": key, "expiry": expiry})
 
@@ -297,17 +432,25 @@ def create_token(username, ip):
 
 
 # ✅ -------- NEW TRIAL SYSTEM (ADD THIS) --------
-@limiter.limit("5 per minute")
 @app.route("/check-trial", methods=["POST"])
+@limiter.limit("5 per minute")
 def check_trial():
-    
-    data = request.json
-    device = data.get("device")
-    ip = request.remote_addr
-    pc_name = data.get("pc_name")
+    data = request.get_json(silent=True) or {}
+    device = clean_device(data.get("device"))
+    ip = client_ip()
+    pc_name = clean_text(data.get("pc_name"))
 
-    conn = sqlite3.connect(DB)
+    if not device:
+        return signed_response({"trial": False, "days_left": 0})
+
+    conn = get_db()
     c = conn.cursor()
+
+    # 🚫 A device that already had a license does not get a new free trial
+    c.execute("SELECT 1 FROM licensed_devices WHERE device=? UNION SELECT 1 FROM licenses WHERE device=?", (device, device))
+    if c.fetchone():
+        conn.close()
+        return signed_response({"trial": False, "days_left": 0})
 
     # ✅ Check device
     c.execute("SELECT start_date FROM trials WHERE device=?", (device,))
@@ -315,56 +458,61 @@ def check_trial():
 
     today = datetime.date.today()
 
-    # 🚫 STEP 2: Block multiple trials from same IP
-    c.execute("SELECT * FROM trials WHERE ip=?", (ip,))
-    ip_exists = c.fetchone()
+    # 🚫 STEP 2: Limit trials from the same IP
+    c.execute("SELECT COUNT(*) FROM trials WHERE ip=?", (ip,))
+    ip_count = c.fetchone()[0]
 
-    if not row and ip_exists:
+    if not row and ip_count >= TRIALS_PER_IP:
         conn.close()
-        return jsonify({"trial": False, "days_left": 0})
+        return signed_response({"trial": False, "days_left": 0})
 
     # 🥇 First time → create trial
     if not row:
         c.execute(
-            "INSERT INTO trials VALUES (?, ?, ?, ?)",
+            "INSERT INTO trials (device, start_date, ip, pc_name) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
             (device, str(today), ip, pc_name)
         )
         conn.commit()
         conn.close()
-        return jsonify({"trial": True, "days_left": 30})
+        return signed_response({"trial": True, "days_left": TRIAL_DAYS})
 
     # 🥈 Existing user
     start_date = datetime.datetime.strptime(row[0], "%Y-%m-%d").date()
     days_used = (today - start_date).days
-    days_left = max(0, 30 - days_used)
+    days_left = max(0, TRIAL_DAYS - days_used)
 
     conn.close()
 
-    return jsonify({
+    return signed_response({
         "trial": days_left > 0,
         "days_left": days_left
     })
 
 # -------- RESET DEVICE --------
-@limiter.limit("3 per minute")
 @app.route("/reset", methods=["POST"])
+@limiter.limit("3 per minute")
 def reset_device():
-    
-    data = request.json
-    key = data.get("key")
+    # Only the admin: otherwise anyone holding a key could move it from PC to PC
+    if not verify_token(request):
+        return jsonify({"status": "unauthorized"}), 401
 
-    conn = sqlite3.connect(DB)
+    data = request.get_json(silent=True) or {}
+    key = clean_text(data.get("key")).strip()
+
+    conn = get_db()
     c = conn.cursor()
 
     c.execute("SELECT reset_count FROM licenses WHERE key=?", (key,))
     row = c.fetchone()
 
     if not row:
+        conn.close()
         return jsonify({"status": "invalid key"})
 
-    reset_count = row[0]
+    reset_count = row[0] or 0
 
     if reset_count >= 2:
+        conn.close()
         return jsonify({"status": "limit reached"})
 
     # reset device
@@ -377,15 +525,15 @@ def reset_device():
 ADMIN_USER = "admin"
 import bcrypt
 
-ADMIN_PASS_HASH = b"$2b$12$kauhyIBW4ODkUtWMcLixHO1DPhs.I6Jp1XOuQJS3/Z4R.EUu4BQBu"
+ADMIN_PASS_HASH = os.environ.get("ADMIN_PASS_HASH", "").encode() or b"$2b$12$kauhyIBW4ODkUtWMcLixHO1DPhs.I6Jp1XOuQJS3/Z4R.EUu4BQBu"
 
 # check
 
 
-@limiter.limit("5 per minute")
 @app.route("/login", methods=["GET", "POST"])
+@limiter.limit("5 per minute", methods=["POST"])
 def login():
-    ip = request.remote_addr
+    ip = client_ip()
     now = datetime.datetime.now()
 
     # 🔒 Check if blocked
@@ -393,13 +541,15 @@ def login():
         attempts, last_attempt = login_attempts[ip]
 
         if attempts >= MAX_ATTEMPTS:
-            diff = (now - last_attempt).seconds
-            if diff < BLOCK_TIME:
+            diff = int((now - last_attempt).total_seconds())
+            if diff >= BLOCK_TIME:
+                login_attempts.pop(ip, None)  # block is over: start counting again
+            else:
                 return f"🚫 Too many attempts. Try again in {BLOCK_TIME - diff} seconds"
 
     if request.method == "POST":
-        user = request.form.get("user")
-        pwd = request.form.get("pass")
+        user = request.form.get("user", "")
+        pwd = request.form.get("pass", "")
 
         if user == ADMIN_USER and bcrypt.checkpw(pwd.encode(), ADMIN_PASS_HASH):
             login_attempts.pop(ip, None)  # reset on success
@@ -460,12 +610,21 @@ def verify_token(request):
     try:
         data = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
 
-        if data["ip"] != request.remote_addr:
+        if data["ip"] != client_ip():
             return False
 
         return True
     except:
         return False
+
+# Keep the admin logged in while working (the 5 minute token is renewed on each request)
+@app.after_request
+def renew_admin_token(resp):
+    if request.endpoint not in ("login", "logout") and request.cookies.get("token") and verify_token(request):
+        resp.set_cookie("token", create_token(ADMIN_USER, client_ip()), max_age=JWT_EXPIRY,
+                        httponly=True, secure=True, samesite="Strict", path="/")
+    return resp
+
 
 # -------- ADMIN PANEL --------
 @app.route("/admin")
@@ -473,7 +632,7 @@ def admin():
     if not verify_token(request):
         return "<script>window.location='/login'</script>"
         
-    conn = sqlite3.connect(DB)
+    conn = get_db()
     c = conn.cursor()
 
     c.execute("SELECT COUNT(*) FROM licenses")
@@ -482,7 +641,7 @@ def admin():
     c.execute("SELECT COUNT(*) FROM licenses WHERE device != ''")
     active_users = c.fetchone()[0]
 
-    c.execute("SELECT key, expiry, device, email, pc_name FROM licenses")
+    c.execute("SELECT key, expiry, device, email, pc_name, activated_on FROM licenses ORDER BY expiry DESC, key")
     licenses = c.fetchall()
 
     c.execute("SELECT COUNT(*) FROM licenses WHERE device != ''")
@@ -491,7 +650,10 @@ def admin():
     c.execute("SELECT COUNT(*) FROM trials")
     trial_users = c.fetchone()[0]
 
-    # ✅ ADD THIS HERE
+    c.execute("SELECT payment_id, created_at, email, amount, note FROM payments "
+              "WHERE license_key='' AND note != '' ORDER BY created_at DESC")
+    held = c.fetchall()
+
     conversion = 0
     if (paid_users + trial_users) > 0:
         conversion = int((paid_users / (paid_users + trial_users)) * 100)
@@ -581,6 +743,12 @@ def admin():
     📥 Export Trials
     </button>
 
+    <form action="/import" method="POST" enctype="multipart/form-data" style="margin-top:15px;">
+        📤 Import exported CSV:
+        <input type="file" name="files" accept=".csv" multiple required style="width:auto;">
+        <button type="submit" style="padding:10px; background:#64748b; border:none; border-radius:5px; cursor:pointer;">Import</button>
+    </form>
+
     <h3 id="newKey"></h3>
 
     <div class="cards">
@@ -604,6 +772,22 @@ def admin():
 
     </div>
 
+    {% if held %}
+    <h3>⚠️ Payments on hold (no key sent)</h3>
+    <table>
+        <tr><th>Payment</th><th>Date</th><th>Email</th><th>Amount</th><th>Reason</th><th>Action</th></tr>
+        {% for p in held %}
+        <tr>
+            <td>{{p[0]}}</td><td>{{p[1]}}</td><td>{{p[2]}}</td><td>₹{{(p[3] or 0) / 100}}</td><td>{{p[4]}}</td>
+            <td>
+                <button class="copy" onclick='held({{p[0]|tojson}}, "approve")'>Give key</button>
+                <button class="delete" onclick='held({{p[0]|tojson}}, "dismiss")'>Dismiss</button>
+            </td>
+        </tr>
+        {% endfor %}
+    </table>
+    {% endif %}
+
     <input type="text" id="search" placeholder="🔍 Search Key..." onkeyup="searchTable()">
 
     <table id="table">
@@ -619,14 +803,15 @@ def admin():
         {% for row in licenses %}
         <tr>
             <td>{{row[0]}}</td>
-            <td>{{row[1]}}</td>
+            <td>{{row[1] if row[5] or row[1] == 'lifetime' else 'Not activated'}}</td>
             <td>{{row[2]}}</td>
             <td>{{row[3]}}</td>
-            <td>{{row[4]}}</td>            
+            <td>{{row[4]}}</td>
             <td>
-                <button class="copy" onclick="copyText('{{row[0]}}')">Copy</button>
-                <button class="reset" onclick="resetDevice('{{row[0]}}')">Reset</button>
-                <button class="delete" onclick="del('{{row[0]}}')">Delete</button>
+                <button class="copy" onclick='copyText({{row[0]|tojson}})'>Copy</button>
+                {% if row[3] %}<button class="copy" onclick='emailKey({{row[0]|tojson}})'>Email</button>{% endif %}
+                <button class="reset" onclick='resetDevice({{row[0]|tojson}})'>Reset</button>
+                <button class="delete" onclick='del({{row[0]|tojson}})'>Delete</button>
             </td>
         </tr>
         {% endfor %}
@@ -656,18 +841,33 @@ def admin():
 
     if (data.key) {
         document.getElementById("newKey").innerText =
-            "New Key: " + data.key + " (Expiry: " + data.expiry + ")";
+            "New Key: " + data.key + " (1 year from activation)";
     } else {
         alert("Unauthorized");
     }
 }
+
+    async function emailKey(key){
+        if(confirm("Send this key to the customer again?")){
+            const res = await fetch("/email-key/" + encodeURIComponent(key), {method: "POST"});
+            alert(await res.text());
+        }
+    }
+
+    async function held(id, action){
+        if(confirm(action == "approve" ? "Create a key and email it?" : "Remove from this list?")){
+            const res = await fetch("/held/" + encodeURIComponent(id) + "/" + action, {method: "POST"});
+            alert(await res.text());
+            window.location.reload();
+        }
+    }
 
     async function del(key){
 
         if(confirm("Delete license?")){
 
             const res = await fetch(
-                "/delete/" + key,
+                "/delete/" + encodeURIComponent(key),
                 {
                     method: "POST"
                 }
@@ -682,7 +882,7 @@ def admin():
         if(confirm("Reset device?")){
 
             const res = await fetch(
-                "/reset-device/" + key,
+                "/reset-device/" + encodeURIComponent(key),
                 {
                     method: "POST"
                 }
@@ -733,17 +933,54 @@ document.onscroll = resetTimer;
     return render_template_string(
     html,
     licenses=licenses,
+    held=held,
     total_keys=total_keys,
     active_users=active_users,
     conversion=conversion
 )
+@app.route("/email-key/<key>", methods=["POST"])
+def email_key(key):
+    if not verify_token(request):
+        return "Unauthorized", 401
+    c = get_db().cursor()
+    c.execute("SELECT email FROM licenses WHERE key=?", (key,))
+    row = c.fetchone()
+    if not row or not row[0]:
+        return "No email saved for this key", 404
+    return "Email sent" if send_email(row[0], key) else "Email could NOT be sent. Check EMAIL_PASS and the server log."
+
+
+@app.route("/held/<payment_id>/<action>", methods=["POST"])
+def held_payment(payment_id, action):
+    if not verify_token(request):
+        return "Unauthorized", 401
+    if action not in ("approve", "dismiss"):
+        return "Unknown action", 400
+    conn = get_db()
+    c = conn.cursor()
+    key = new_license_key() if action == "approve" else ""
+    # The WHERE makes a double click harmless
+    c.execute("UPDATE payments SET license_key=?, note='' WHERE payment_id=? AND license_key='' AND note != ''", (key, payment_id))
+    if c.rowcount != 1:
+        return "Already done", 409
+    if not key:
+        conn.commit()
+        return "Removed"
+    c.execute("SELECT email FROM payments WHERE payment_id=?", (payment_id,))
+    email = c.fetchone()[0] or ""
+    insert_license(c, key, email)
+    conn.commit()
+    sent = bool(email) and send_email(email, key)
+    return f"Key {key} created. " + ("Email sent." if sent else "Email NOT sent, please send the key yourself.")
+
+
 # 🧩 DELETE LICENSE (PASTE HERE 👇)
 @app.route("/delete/<key>", methods=["POST"])
 def delete_license(key):
     if not verify_token(request):
         return "Unauthorized"
 
-    conn = sqlite3.connect(DB)
+    conn = get_db()
     c = conn.cursor()
     c.execute("DELETE FROM licenses WHERE key=?", (key,))
     conn.commit()
@@ -757,7 +994,7 @@ def reset_device_admin(key):
     if not verify_token(request):
         return "Unauthorized"
 
-    conn = sqlite3.connect(DB)
+    conn = get_db()
     c = conn.cursor()
     c.execute("UPDATE licenses SET device='', reset_count=0 WHERE key=?", (key,))
     conn.commit()
@@ -770,11 +1007,11 @@ def trial_users():
     if not verify_token(request):
         return "<script>window.location='/login'</script>"
 
-    conn = sqlite3.connect(DB)
+    conn = get_db()
     c = conn.cursor()
 
     c.execute(
-        "SELECT device, start_date, ip, pc_name FROM trials"
+        "SELECT device, start_date, ip, pc_name FROM trials ORDER BY start_date DESC, device"
     )
     rows = c.fetchall()
 
@@ -784,7 +1021,7 @@ def trial_users():
     for device, start_date, ip, pc_name in rows:
         start = datetime.datetime.strptime(start_date, "%Y-%m-%d").date()
         days_used = (today - start).days
-        days_left = max(0, 30 - days_used)
+        days_left = max(0, TRIAL_DAYS - days_used)
 
         data.append(
             (device, ip, start_date, days_left, pc_name)
@@ -828,7 +1065,7 @@ def trial_users():
     <td>{{row[3]}}</td>
     <td>{{row[4]}}</td>
     <td>
-        <button onclick="deleteTrial('{{row[0]}}')" 
+        <button onclick='deleteTrial({{row[0]|tojson}})' 
         style="background:#ef4444; border:none; padding:5px; border-radius:5px;">
         Delete
         </button>
@@ -846,7 +1083,7 @@ def trial_users():
         if(confirm("Delete user?")){
 
             await fetch(
-                "/delete-trial/" + device,
+                "/delete-trial/" + encodeURIComponent(device),
                 {
                     method: "POST"
                 }
@@ -864,12 +1101,12 @@ def trial_users():
 
     return render_template_string(html, data=data)
 
-@app.route("/delete-trial/<device>", methods=["POST"])
+@app.route("/delete-trial/<path:device>", methods=["POST"])
 def delete_trial(device):
     if not verify_token(request):
         return "Unauthorized"
 
-    conn = sqlite3.connect(DB)
+    conn = get_db()
     c = conn.cursor()
     c.execute("DELETE FROM trials WHERE device=?", (device,))
     conn.commit()
@@ -883,11 +1120,11 @@ def export_licenses():
     if not verify_token(request):
         return "Unauthorized"
 
-    conn = sqlite3.connect(DB)
+    conn = get_db()
     c = conn.cursor()
 
     c.execute(
-        "SELECT key, expiry, device, email, pc_name FROM licenses"
+        "SELECT key, expiry, device, email, pc_name, activated_on, reset_count FROM licenses ORDER BY expiry DESC, key"
     )
     rows = c.fetchall()
     conn.close()
@@ -901,9 +1138,11 @@ def export_licenses():
         "Expiry",
         "Device",
         "Email",
-        "PC Name"
+        "PC Name",
+        "Activated On",
+        "Reset Count"
     ])
-    writer.writerows(rows)
+    writer.writerows(csv_safe(rows))
 
     # Output the CSV data from the buffer to the response
     response = make_response(si.getvalue())
@@ -918,11 +1157,11 @@ def export_trials():
     if not verify_token(request):
         return "Unauthorized"
 
-    conn = sqlite3.connect(DB)
+    conn = get_db()
     c = conn.cursor()
 
     c.execute(
-        "SELECT device, start_date, ip, pc_name FROM trials"
+        "SELECT device, start_date, ip, pc_name FROM trials ORDER BY start_date DESC, device"
     )
     rows = c.fetchall()
     conn.close()
@@ -937,7 +1176,7 @@ def export_trials():
         "IP",
         "PC Name"
     ])
-    writer.writerows(rows)
+    writer.writerows(csv_safe(rows))
 
     # Output the CSV data from the buffer to the response
     response = make_response(si.getvalue())
@@ -947,13 +1186,87 @@ def export_trials():
     return response
 
 
+# IMPORT (licenses.csv / trials.csv made by the two export buttons)
+IMPORT_TABLES = {
+    # made by the old server
+    ("Key", "Expiry", "Device", "Email", "PC Name"): ("licenses", ("key", "expiry", "device", "email", "pc_name"), 1),
+    ("Key", "Expiry", "Device", "Email", "PC Name", "Activated On", "Reset Count"):
+        ("licenses", ("key", "expiry", "device", "email", "pc_name", "activated_on", "reset_count"), 1),
+    ("Device", "Start Date", "IP", "PC Name"): ("trials", ("device", "start_date", "ip", "pc_name"), 1),
+}
+
+
+def read_import(name, data):
+    """Returns (table, columns, rows). Raises ValueError when anything looks wrong."""
+    try:
+        rows = [r for r in csv.reader(io.StringIO(data.decode("utf-8-sig"), newline="")) if any(r)]
+    except (UnicodeDecodeError, csv.Error):
+        raise ValueError(f"{name}: not a CSV file made by the export buttons")
+    spec = IMPORT_TABLES.get(tuple(rows[0])) if rows else None
+    if not spec:
+        raise ValueError(f"{name}: not a CSV file made by the export buttons")
+    table, columns, date_col = spec
+    out = []
+    for n, row in enumerate(rows[1:], start=2):
+        if len(row) != len(columns) or not row[0].strip():
+            raise ValueError(f"{name}, row {n}: columns are missing")
+        # undo csv_safe()
+        row = [v[1:] if v[:1] == "'" and v[1:2] and v[1] in "=+-@" else v for v in (clean_text(v) for v in row)]
+        date = row[date_col]
+        if not (table == "licenses" and date == "lifetime"):
+            try:
+                ok = datetime.datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d") == date
+            except ValueError:
+                ok = False
+            if not ok:
+                raise ValueError(f"{name}, row {n}: wrong date '{date}'. Was the file saved again in Excel? "
+                                 "Use the original exported file.")
+        if table == "licenses":
+            if len(row) == 5:
+                # Bound, or already expired: the year is over or running, do not start a new one
+                started = row[2] or (date != "lifetime" and date < str(datetime.date.today()))
+                row += ["before" if started else "", 0]
+            else:
+                row[6] = int(row[6]) if row[6].isdigit() else 0
+        out.append(row)
+    if table == "licenses":
+        columns = ("key", "expiry", "device", "email", "pc_name", "activated_on", "reset_count")
+    return table, columns, out
+
+
+@app.route("/import", methods=["POST"])
+def import_csv():
+    if not verify_token(request):
+        return "Unauthorized", 401
+
+    try:
+        parsed = [read_import(f.filename, f.read()) for f in request.files.getlist("files") if f.filename]
+        if not parsed:
+            raise ValueError("No file selected")
+    except ValueError as e:
+        return render_template_string("<h3>❌ Nothing imported</h3><p>{{msg}}</p><a href='/admin'>⬅ Back</a>", msg=str(e)), 400
+
+    conn = get_db()
+    c = conn.cursor()
+    result = []
+    for table, columns, rows in parsed:
+        added = 0
+        for row in rows:
+            # Rows that already exist are left as they are, so importing twice is safe
+            c.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))}) "
+                      "ON CONFLICT DO NOTHING", row)
+            added += c.rowcount
+        result.append(f"{table}: {added} added, {len(rows) - added} already there")
+    c.execute("INSERT INTO licensed_devices SELECT DISTINCT device FROM licenses WHERE device IS NOT NULL AND device != '' ON CONFLICT DO NOTHING")
+    conn.commit()
+    return render_template_string("<h3>✅ Import finished</h3>{% for x in result %}<p>{{x}}</p>{% endfor %}<a href='/admin'>⬅ Back</a>", result=result)
+
+
 # WEBHOOK
-@limiter.limit("20 per minute")
 @app.route("/webhook", methods=["POST"])
+@limiter.limit("20 per minute")
 def razorpay_webhook():
     print("🔥 Webhook triggered")
-    import hmac, hashlib
-
     webhook_secret = os.environ.get("RAZORPAY_WEBHOOK_SECRET")
 
     if not webhook_secret:
@@ -970,7 +1283,7 @@ def razorpay_webhook():
         hashlib.sha256
     ).hexdigest()
 
-    if generated_signature != received_signature:
+    if not hmac.compare_digest(generated_signature, received_signature or ""):
         return "Invalid signature", 400
 
     data = request.json
@@ -979,33 +1292,49 @@ def razorpay_webhook():
     if data.get("event") == "payment.captured":
         payment = data["payload"]["payment"]["entity"]
 
-        email = payment.get("email") or ""
-        phone = payment.get("contact")
+        email = clean_text(payment.get("email"))
+        payment_id = payment.get("id")
 
-        # 🔥 Generate license
-        key = ''.join(random.choices(string.ascii_uppercase + string.digits, k=12))
-        expiry = str(datetime.date.today() + datetime.timedelta(days=365))
+        # 💰 Right product? Same account may also receive other payments.
+        amount = payment.get("amount")
+        note = ""
+        if payment.get("currency", "INR") != "INR":
+            note = f"Currency {clean_text(payment.get('currency'), 10)}"
+        elif not LICENSE_PRICE_PAISE:
+            print("WARNING: LICENSE_PRICE_PAISE not set, every payment creates a license")
+        elif not isinstance(amount, int) or amount < LICENSE_PRICE_PAISE:
+            note = "Amount is less than the license price"
 
-        conn = sqlite3.connect(DB)
+        key = "" if note else new_license_key()
+
+        conn = get_db()
         c = conn.cursor()
 
-        c.execute(
-            "INSERT INTO licenses (key, expiry, device, email, pc_name) VALUES (?, ?, ?, ?, ?)",
-            (key, expiry, "", email, "")
-        )
+        # Razorpay sends the same event again if a reply is slow: one payment = one key
+        if payment_id:
+            c.execute("INSERT INTO payments (payment_id, license_key, created_at, email, amount, note) "
+                      "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                      (payment_id, key, datetime.datetime.now().isoformat(timespec="seconds"), email,
+                       amount if isinstance(amount, int) else None, note))
+            if c.rowcount == 0:
+                return "OK", 200
 
+        if note:
+            # Never drop it silently: the admin sees it and can still give a key
+            conn.commit()
+            print(f"Payment {payment_id} on hold: {note}")
+            return "OK", 200
+
+        insert_license(c, key, email)
         conn.commit()
-        conn.close()
 
-        # 🔥 SEND LICENSE (OPTION 1: print/log)
         if email:
-            send_email(email, key)
+            # In the background, so Razorpay gets its reply immediately
+            threading.Thread(target=send_email, args=(email, key)).start()
         else:
-            print("No email provided, license:", key)
+            print("No email on payment", payment_id, "- see the key in the admin panel")
 
-        print(f"License sent to {email or phone}: {key}")
-
-        # 👉 You can later send via email / WhatsApp
+        print(f"License created for payment {payment_id}")
 
     return "OK", 200
 
