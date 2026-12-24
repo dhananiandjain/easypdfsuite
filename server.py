@@ -40,7 +40,7 @@ JWT_EXPIRY = 300  # 5 minutes
 
 def send_email(to_email, key):
     """Returns True when Gmail accepted the mail."""
-    sender = "easypdftool.ai@gmail.com"
+    sender = "easypdfsuite.ai@gmail.com"
 
     password = os.environ.get("EMAIL_PASS")   # 🔥 ADD THIS
 
@@ -48,7 +48,7 @@ def send_email(to_email, key):
         print("Email password not set")
         return False
 
-    subject = "Your EASY PDF TOOL License Key"
+    subject = "Your EasyPDF Suite License Key"
     html_body = f"""
 <html>
 <body style="font-family: Arial, sans-serif; background:#f4f6f8; padding:20px;">
@@ -56,7 +56,7 @@ def send_email(to_email, key):
 <div style="max-width:600px; margin:auto; background:white; border-radius:10px; overflow:hidden; box-shadow:0 2px 10px rgba(0,0,0,0.1);">
 
     <div style="background:#1f6aa5; color:white; padding:20px; text-align:center;">
-        <h2 style="margin:0;">EASY PDF TOOL</h2>
+        <h2 style="margin:0;">EasyPDF Suite</h2>
         <p style="margin:0;">License Activation</p>
     </div>
 
@@ -76,7 +76,7 @@ def send_email(to_email, key):
 
         <h4>How to activate:</h4>
         <ol>
-            <li>Open EASY PDF TOOL</li>
+            <li>Open EasyPDF Suite</li>
             <li>Click <b>Activate License</b></li>
             <li>Paste your key</li>
         </ol>
@@ -97,7 +97,7 @@ def send_email(to_email, key):
            </a>
        </div>
 
-        <p style="margin-top:20px;">Thank you,<br><b>EASY PDF TOOL Team</b></p>
+        <p style="margin-top:20px;">Thank you,<br><b>EasyPDF Suite Team</b></p>
     </div>
 
 </div>
@@ -707,7 +707,7 @@ def admin():
     <body>
 
    <header>
-🚀 EASY PDF TOOL - ADMIN DASHBOARD
+🚀 EasyPDF Suite - ADMIN DASHBOARD
 <button onclick="window.location='/logout'" style="float:right; padding:5px 10px;">Logout</button>
 </header>
 
